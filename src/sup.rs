@@ -153,6 +153,18 @@ pub fn run_sup(
                 let mut ui = UI::new();
                 ui.log_abort();
                 let mut repo = Repository::open(".").context("failed to open git repository")?;
+                // A hard reset doesn't clean up an in-progress rebase's state
+                // files, so explicitly abort the rebase first.
+                match repo.state() {
+                    git2::RepositoryState::Rebase
+                    | git2::RepositoryState::RebaseInteractive
+                    | git2::RepositoryState::RebaseMerge => {
+                        if let Err(e) = crate::pull::abort_rebase(&repo) {
+                            warn!("Failed to abort in-progress rebase: {e}");
+                        }
+                    }
+                    _ => {}
+                }
                 reset_repo(&mut ui, &mut repo, &original_head)?;
 
                 // Restore stashed changes if any
@@ -181,10 +193,15 @@ pub fn run_sup(
                 let mut ui = UI::new();
                 ui.log_continuing_interrupted_operation();
 
-                // 1. If a merge is in progress, finish it (assume user resolved conflicts and staged files)
+                // 1. If a merge or rebase is in progress, finish it (assume user
+                //    resolved conflicts and staged files)
                 let mut repo = Repository::open(".").context("failed to open git repository")?;
-                if repo.state() == git2::RepositoryState::Merge {
-                    merge_repo(&mut ui, &mut repo)?;
+                match repo.state() {
+                    git2::RepositoryState::Merge => merge_repo(&mut ui, &mut repo)?,
+                    git2::RepositoryState::Rebase
+                    | git2::RepositoryState::RebaseInteractive
+                    | git2::RepositoryState::RebaseMerge => continue_rebase(&mut ui, &mut repo)?,
+                    _ => {}
                 }
 
                 // 2. Apply stash if it was created
@@ -295,6 +312,19 @@ fn merge_repo(ui: &mut UI, repo: &mut Repository) -> Result<()> {
     repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parent_refs)?;
     repo.cleanup_state()?;
     debug!("Merge commit created and merge state cleaned up");
+    Ok(())
+}
+
+#[instrument(skip_all)]
+fn continue_rebase(ui: &mut UI, repo: &mut Repository) -> Result<()> {
+    ui.configure_finishing_rebase_progress(&Span::current());
+    if repo.index()?.has_conflicts() {
+        anyhow::bail!(
+            "Cannot continue: rebase conflicts still present. Please resolve and stage all files."
+        );
+    }
+    crate::pull::continue_rebase(repo)?;
+    debug!("Rebase continued and completed");
     Ok(())
 }
 

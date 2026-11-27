@@ -230,6 +230,7 @@ fn test_stash_and_pop_uncommitted_and_commited_nonconflicting_changes() {
     run_git(&repo2, &["clone", &repo1_url, "."]);
     run_git(&repo2, &["config", "user.email", "test@example.com"]);
     run_git(&repo2, &["config", "user.name", "Test"]);
+    run_git(&repo2, &["config", "pull.rebase", "false"]);
 
     // change repo1
     fs::write(repo1.join("file.txt"), "updated\n").unwrap();
@@ -341,6 +342,7 @@ fn test_abort_on_conflicting_commit_and_uncommitted_change() {
     run_git(&repo2, &["clone", &repo1_url, "."]);
     run_git(&repo2, &["config", "user.email", "test@example.com"]);
     run_git(&repo2, &["config", "user.name", "Test"]);
+    run_git(&repo2, &["config", "pull.rebase", "false"]);
 
     // change repo1
     fs::write(repo1.join("file.txt"), "updated\n").unwrap();
@@ -455,6 +457,7 @@ fn test_continue_applies_stash_after_conflict_resolution() {
     run_git(&repo2, &["clone", &repo1_url, "."]);
     run_git(&repo2, &["config", "user.email", "test@example.com"]);
     run_git(&repo2, &["config", "user.name", "Test"]);
+    run_git(&repo2, &["config", "pull.rebase", "false"]);
 
     // change repo1 (remote)
     fs::write(repo1.join("file.txt"), "updated\n").unwrap();
@@ -519,6 +522,7 @@ fn test_continue_applies_stash_after_conflict_resolution_then_commit_is_pushed()
     run_git(temp.path(), &["clone", &repo1_url, "repo2"]);
     run_git(&repo2, &["config", "user.email", "test@example.com"]);
     run_git(&repo2, &["config", "user.name", "Test"]);
+    run_git(&repo2, &["config", "pull.rebase", "false"]);
 
     // Initial commit in repo2, then push to bare repo1
     fs::write(repo2.join("file.txt"), "initial\n").unwrap();
@@ -939,6 +943,241 @@ exit 1
 }
 
 #[test]
+fn test_commit_and_push_after_automatic_rebase_when_configured() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo1 = temp.path().join("repo1_bare");
+    let repo2 = temp.path().join("repo2");
+    // Create bare repo1
+    run_git(temp.path(), &["init", "--bare", "repo1_bare"]);
+
+    // Clone repo1 to repo2 (creates working directory)
+    let repo1_url = file_url(&repo1);
+    run_git(temp.path(), &["clone", &repo1_url, "repo2"]);
+    run_git(&repo2, &["config", "user.email", "test@example.com"]);
+    run_git(&repo2, &["config", "user.name", "Test"]);
+    // Configure repo2 to rebase instead of merge on pull
+    run_git(&repo2, &["config", "pull.rebase", "true"]);
+
+    // Initial commit in repo2, then push to bare repo1
+    fs::write(
+        repo2.join("file.txt"),
+        "line0\ninitial-line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&repo2, &["add", "."]);
+    run_git(&repo2, &["commit", "-m", "initial"]);
+    run_git(&repo2, &["push", "origin", "master"]);
+
+    // Simulate remote change: clone repo1 to temp remote_work, commit, push
+    let remote_work = temp.path().join("remote_work");
+    run_git(temp.path(), &["clone", &repo1_url, "remote_work"]);
+    run_git(&remote_work, &["config", "user.email", "test@example.com"]);
+    run_git(&remote_work, &["config", "user.name", "Test"]);
+    fs::write(
+        remote_work.join("file.txt"),
+        "line0\nupdated-line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&remote_work, &["add", "."]);
+    run_git(&remote_work, &["commit", "-m", "update"]);
+    run_git(&remote_work, &["push", "origin", "master"]);
+
+    // In repo2: make committed non-conflicting change that requires a rebase
+    fs::write(
+        repo2.join("file.txt"),
+        "line0\ninitial-line1\nline2\nline3\nline4-changed\nline5\n",
+    )
+    .unwrap();
+    run_git(&repo2, &["add", "."]);
+    run_git(&repo2, &["commit", "-m", "local change"]);
+
+    // make uncommitted non-conflicting change in repo2
+    fs::write(repo2.join("file2.txt"), "localnewfile\n").unwrap();
+
+    // run sup in repo2 (should succeed and push changes)
+    run_sup(&repo2, &["-m", "commit message"], false);
+
+    // check that file2.txt (popped from stash) is present and correct
+    let content = file_content(&repo2.join("file2.txt"));
+    assert_eq!(content, "localnewfile\n");
+
+    // check that file.txt has rebased content (both changes applied)
+    let content = file_content(&repo2.join("file.txt"));
+    assert_eq!(
+        content,
+        "line0\nupdated-line1\nline2\nline3\nline4-changed\nline5\n"
+    );
+
+    // verify that the commit was pushed to the remote
+    let verify_repo = temp.path().join("verify");
+    run_git(temp.path(), &["clone", &repo1_url, "verify"]);
+    let content = fs::read_to_string(verify_repo.join("file.txt")).unwrap();
+    assert_eq!(
+        content,
+        "line0\nupdated-line1\nline2\nline3\nline4-changed\nline5\n"
+    );
+    let content = fs::read_to_string(verify_repo.join("file2.txt")).unwrap();
+    assert_eq!(content, "localnewfile\n");
+
+    // Rebase gives a linear history: no merge commit.
+    insta::assert_snapshot!(
+    git_log(&repo2),
+    @r"
+    * commit-message
+    * local-change
+    * update
+    * initial
+    ");
+}
+
+#[test]
+fn test_continue_after_rebase_conflict_resolution_then_push() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo1 = temp.path().join("repo1_bare");
+    let repo2 = temp.path().join("repo2");
+    // Create bare repo1
+    run_git(temp.path(), &["init", "--bare", "repo1_bare"]);
+
+    // Clone repo1 to repo2 (creates working directory)
+    let repo1_url = file_url(&repo1);
+    run_git(temp.path(), &["clone", &repo1_url, "repo2"]);
+    run_git(&repo2, &["config", "user.email", "test@example.com"]);
+    run_git(&repo2, &["config", "user.name", "Test"]);
+    // Configure repo2 to rebase instead of merge on pull
+    run_git(&repo2, &["config", "pull.rebase", "true"]);
+
+    // Initial commit in repo2, then push to bare repo1
+    fs::write(repo2.join("file.txt"), "initial\n").unwrap();
+    run_git(&repo2, &["add", "."]);
+    run_git(&repo2, &["commit", "-m", "initial"]);
+    run_git(&repo2, &["push", "origin", "master"]);
+
+    // Simulate remote change: clone repo1 to temp remote_work, commit, push
+    let remote_work = temp.path().join("remote_work");
+    run_git(temp.path(), &["clone", &repo1_url, "remote_work"]);
+    run_git(&remote_work, &["config", "user.email", "test@example.com"]);
+    run_git(&remote_work, &["config", "user.name", "Test"]);
+    fs::write(remote_work.join("file.txt"), "updated\n").unwrap();
+    run_git(&remote_work, &["add", "."]);
+    run_git(&remote_work, &["commit", "-m", "update"]);
+    run_git(&remote_work, &["push", "origin", "master"]);
+
+    // In repo2: make committed conflicting change
+    fs::write(repo2.join("file.txt"), "localchange\n").unwrap();
+    run_git(&repo2, &["add", "."]);
+    run_git(&repo2, &["commit", "-m", "local change"]);
+
+    // make uncommitted non-conflicting change in repo2
+    fs::write(repo2.join("file2.txt"), "localnewfile\n").unwrap();
+
+    // run sup in repo2 (should fail due to rebase conflict, but store commit message)
+    run_sup(&repo2, &["-m", "commit message"], true);
+
+    // file.txt should have conflict markers
+    let content = file_content(&repo2.join("file.txt"));
+    assert!(
+        content.contains("<<<<<<<") && content.contains("=======") && content.contains(">>>>>>>")
+    );
+
+    // resolve conflict manually (simulate user fix)
+    fs::write(repo2.join("file.txt"), "resolved\n").unwrap();
+    run_git(&repo2, &["add", "file.txt"]);
+
+    // run sup with --continue (should finish rebase and apply stashed changes)
+    run_sup(&repo2, &["--continue"], false);
+
+    // check that file2.txt (popped from stash) is present and correct
+    let content = file_content(&repo2.join("file2.txt"));
+    assert_eq!(content, "localnewfile\n");
+    // check that file.txt has resolved content
+    let content = file_content(&repo2.join("file.txt"));
+    assert_eq!(content, "resolved\n");
+
+    // Clone remote to a third repo to verify push
+    let verify_repo = temp.path().join("verify");
+    run_git(temp.path(), &["clone", &repo1_url, "verify"]);
+    let content = fs::read_to_string(verify_repo.join("file.txt")).unwrap();
+    assert_eq!(content, "resolved\n");
+    let content = fs::read_to_string(verify_repo.join("file2.txt")).unwrap();
+    assert_eq!(content, "localnewfile\n");
+
+    // Rebase gives linear history: local change replayed on top of update.
+    insta::assert_snapshot!(
+    git_log(&repo2),
+    @r"
+    * commit-message
+    * local-change
+    * update
+    * initial
+    ");
+}
+
+#[test]
+fn test_abort_on_rebase_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo1 = temp.path().join("repo1");
+    let repo2 = temp.path().join("repo2");
+    fs::create_dir(&repo1).unwrap();
+    fs::create_dir(&repo2).unwrap();
+
+    // init repo1
+    run_git(&repo1, &["init"]);
+    run_git(&repo1, &["config", "user.email", "test@example.com"]);
+    run_git(&repo1, &["config", "user.name", "Test"]);
+    fs::write(repo1.join("file.txt"), "initial\n").unwrap();
+    run_git(&repo1, &["add", "."]);
+    run_git(&repo1, &["commit", "-m", "initial"]);
+
+    // clone repo1 to repo2
+    let repo1_url = file_url(&repo1);
+    run_git(&repo2, &["clone", &repo1_url, "."]);
+    run_git(&repo2, &["config", "user.email", "test@example.com"]);
+    run_git(&repo2, &["config", "user.name", "Test"]);
+    // Configure repo2 to rebase instead of merge on pull
+    run_git(&repo2, &["config", "pull.rebase", "true"]);
+
+    // change repo1
+    fs::write(repo1.join("file.txt"), "updated\n").unwrap();
+    run_git(&repo1, &["add", "."]);
+    run_git(&repo1, &["commit", "-m", "update"]);
+
+    // make committed conflicting change in repo2
+    fs::write(repo2.join("file.txt"), "localchange\n").unwrap();
+    run_git(&repo2, &["add", "."]);
+    run_git(&repo2, &["commit", "-m", "local change"]);
+
+    // make uncommitted non conflicting change in repo2
+    fs::write(repo2.join("file2.txt"), "localnewfile\n").unwrap();
+
+    // run sup in repo2 (should fail due to rebase conflict)
+    run_sup(&repo2, &[], true);
+
+    // file.txt should have conflict markers
+    let content = file_content(&repo2.join("file.txt"));
+    assert!(
+        content.contains("<<<<<<<") && content.contains("=======") && content.contains(">>>>>>>")
+    );
+
+    // run sup with abort flag
+    run_sup(&repo2, &["--abort"], false);
+
+    // repo must no longer be mid-rebase and local commit/uncommitted change restored
+    let content = file_content(&repo2.join("file.txt"));
+    assert_eq!(content, "localchange\n");
+    let content = file_content(&repo2.join("file2.txt"));
+    assert_eq!(content, "localnewfile\n");
+
+    insta::assert_snapshot!(
+    git_log(&repo2),
+    @r"
+    * local-change
+    | * update
+    |/  
+    * initial
+    ");
+}
+
+#[test]
 fn test_commit_and_push_after_automatic_normal_merge() {
     let temp = tempfile::tempdir().unwrap();
     let repo1 = temp.path().join("repo1_bare");
@@ -951,6 +1190,7 @@ fn test_commit_and_push_after_automatic_normal_merge() {
     run_git(temp.path(), &["clone", &repo1_url, "repo2"]);
     run_git(&repo2, &["config", "user.email", "test@example.com"]);
     run_git(&repo2, &["config", "user.name", "Test"]);
+    run_git(&repo2, &["config", "pull.rebase", "false"]);
 
     // Initial commit in repo2, then push to bare repo1
     fs::write(
