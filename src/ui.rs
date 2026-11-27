@@ -71,4 +71,9 @@ impl UI {
         span.pb_set_message("Finishing merge in progress (creating merge commit)");
         span.pb_set_finish_message(&format!("{FLOPPY_DISK}Finished merge commit"));
     }
+
+    pub(crate) fn configure_finishing_rebase_progress(&mut self, span: &Span) {
+        span.pb_set_message("Finishing rebase in progress");
+        span.pb_set_finish_message(&format!("{FLOPPY_DISK}Finished rebase"));
+    }
 }

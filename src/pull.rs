@@ -255,6 +255,18 @@ impl Pulling {
         Ok(())
     }
 
+    fn do_rebase<'a>(
+        &mut self,
+        repo: &'a Repository,
+        fetch_commit: &git2::AnnotatedCommit<'a>,
+    ) -> Result<(), git2::Error> {
+        // Rebase the current branch (HEAD) onto the fetched remote commit, the
+        // same shape as `git rebase <upstream>`.
+        let head_commit = repo.reference_to_annotated_commit(&repo.head()?)?;
+        let mut rebase = repo.rebase(Some(&head_commit), Some(fetch_commit), None, None)?;
+        step_rebase(repo, &mut rebase)
+    }
+
     #[instrument(skip_all)]
     fn do_merge<'a>(
         &mut self,
@@ -299,11 +311,24 @@ impl Pulling {
             };
             set_merge_finish_message(&span, remote_branch);
         } else if analysis.0.is_normal() {
-            tracing::debug!("Doing a normal merge");
-            // do a normal merge
-            let head_commit = repo.reference_to_annotated_commit(&repo.head()?)?;
-            self.normal_merge(repo, &head_commit, &fetch_commit)?;
-            set_merge_finish_message(&span, remote_branch);
+            // The branches have diverged. Respect the user's pull configuration:
+            // rebase our local commits onto the remote when configured, otherwise
+            // create a merge commit (the historical default).
+            let local_branch = repo
+                .head()
+                .ok()
+                .and_then(|h| h.shorthand().map(|s| s.to_string()));
+            if should_rebase(repo, local_branch.as_deref()) {
+                tracing::debug!("Doing a rebase");
+                self.do_rebase(repo, &fetch_commit)?;
+                set_rebase_finish_message(&span, remote_branch);
+            } else {
+                tracing::debug!("Doing a normal merge");
+                // do a normal merge
+                let head_commit = repo.reference_to_annotated_commit(&repo.head()?)?;
+                self.normal_merge(repo, &head_commit, &fetch_commit)?;
+                set_merge_finish_message(&span, remote_branch);
+            }
         } else {
             tracing::debug!("Nothing to merge, continue");
         }
@@ -327,7 +352,96 @@ impl Pulling {
 }
 
 static MERGE: Emoji<'_, '_> = Emoji("🔀  ", "");
+static REBASE: Emoji<'_, '_> = Emoji("🔃  ", "");
 
 fn set_merge_finish_message(span: &Span, remote_branch: &str) {
     span.pb_set_finish_message(&format!("{MERGE}Merged branch {remote_branch}"));
+}
+
+fn set_rebase_finish_message(span: &Span, remote_branch: &str) {
+    span.pb_set_finish_message(&format!("{REBASE}Rebased onto {remote_branch}"));
+}
+
+/// Decide whether a diverged pull should rebase instead of merge, following
+/// git's own precedence: a `branch.<name>.rebase` setting overrides the global
+/// `pull.rebase`. Anything unset means merge (git's default).
+fn should_rebase(repo: &Repository, branch: Option<&str>) -> bool {
+    let config = match repo.config() {
+        Ok(config) => config,
+        Err(_) => return false,
+    };
+    if let Some(branch) = branch {
+        if let Ok(value) = config.get_string(&format!("branch.{branch}.rebase")) {
+            return parse_rebase_config(&value);
+        }
+    }
+    match config.get_string("pull.rebase") {
+        Ok(value) => parse_rebase_config(&value),
+        Err(_) => false,
+    }
+}
+
+/// Interpret a `pull.rebase` / `branch.<name>.rebase` value. Besides the boolean
+/// forms, git accepts the strategies `merges`, `interactive`, and `preserve`;
+/// all of them still mean "rebase" as far as merge-vs-rebase is concerned.
+fn parse_rebase_config(value: &str) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => false,
+        // A valueless `[pull] rebase` reads back as an empty string, which git
+        // treats as boolean true.
+        "" | "true" | "yes" | "on" | "1" | "interactive" | "i" | "merges" | "m" | "preserve"
+        | "p" => true,
+        _ => false,
+    }
+}
+
+/// Advance an in-progress rebase, committing each applied patch. Returns `Ok(())`
+/// once the rebase finishes cleanly. If a patch produces conflicts, the rebase is
+/// left in progress and an error is returned so the caller can prompt the user to
+/// resolve them and run `sup --continue`.
+fn step_rebase(repo: &Repository, rebase: &mut git2::Rebase) -> Result<(), git2::Error> {
+    let sig = repo.signature()?;
+    while let Some(operation) = rebase.next() {
+        operation?;
+        if repo.index()?.has_conflicts() {
+            tracing::debug!("Rebase conflicts detected...");
+            return Err(git2::Error::from_str(
+                "Rebase conflicts detected, please resolve them manually.",
+            ));
+        }
+        match rebase.commit(None, &sig, None) {
+            Ok(_) => {}
+            // The patch is already contained in the upstream; git skips such
+            // commits during a rebase, so do the same.
+            Err(e) if e.code() == git2::ErrorCode::Applied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    rebase.finish(Some(&sig))?;
+    Ok(())
+}
+
+/// Resume a rebase that was interrupted by conflicts. The caller must have staged
+/// the resolved files. Commits the operation whose conflicts were just resolved,
+/// then plays out the remaining operations.
+pub(crate) fn continue_rebase(repo: &Repository) -> Result<(), git2::Error> {
+    let sig = repo.signature()?;
+    let mut rebase = repo.open_rebase(None)?;
+    if repo.index()?.has_conflicts() {
+        return Err(git2::Error::from_str(
+            "Cannot continue: rebase conflicts still present. Please resolve and stage all files.",
+        ));
+    }
+    match rebase.commit(None, &sig, None) {
+        Ok(_) => {}
+        Err(e) if e.code() == git2::ErrorCode::Applied => {}
+        Err(e) => return Err(e),
+    }
+    step_rebase(repo, &mut rebase)
+}
+
+/// Abort an in-progress rebase, resetting the branch back to where the rebase
+/// started and cleaning up its on-disk state.
+pub(crate) fn abort_rebase(repo: &Repository) -> Result<(), git2::Error> {
+    repo.open_rebase(None)?.abort()
 }

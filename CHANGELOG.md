@@ -8,7 +8,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
-WIP
+### Added
+
+- Respect the `pull.rebase` / `branch.<name>.rebase` git configuration: when the
+  local branch has diverged from the remote, `sup` now rebases local commits onto
+  the remote instead of merging if rebasing is configured. `sup --continue` and
+  `sup --abort` handle an interrupted rebase as well as an interrupted merge.
 
 ## [0.2.1] - 2025-07-28
 
